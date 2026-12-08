@@ -6,7 +6,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 
 NAMA_TOKO = "ANUGRAH FOTOCOPY"
-VERSI = "1.4.1"
+VERSI = "1.4.3"
 BASE = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
 CFG_PATH = os.path.join(BASE, "config.json")
 CFG = json.load(open(CFG_PATH, encoding="utf-8"))
@@ -30,6 +30,10 @@ KASIR
   Enter       Tambahkan barang yang dipilih ke belanjaan (jumlah sesuai kolom Qty)
   Tab         Ketik nama barang, Tab ke kolom Qty (angka langsung terpilih), ketik jumlah, lalu Enter untuk menambah.
               Bisa juga Tab sekali lagi ke tombol "+ Tambah" lalu Enter. Enter berlaku untuk semua tombol yang terfokus.
+  Kalkulator di kolom Qty: ketik hitungan, mis. 3*20+5, 100/4, 2x15, (4+6)*3. Tanda x = kali, : = bagi,
+              koma/titik = desimal. Hasilnya tampil di sebelah kolom (mis. "= 65"); hasil pecahan dibulatkan.
+              Tanda "=" di ujung hitungan boleh dipakai. Enter (juga Enter di tombol angka/numpad) langsung
+              menambahkan barang yang tersorot ke transaksi.
   Esc         Kosongkan kolom cari
   F3          Barang bebas (nama & harga diketik manual)
   F4          Edit harga item terpilih (bisa juga Enter / klik 2x pada item)
@@ -270,6 +274,33 @@ def tulis_pdf(path, judul, info, ringkas, kepala, baris):
     open(path, "wb").write(out)
 
 
+def hitung_ekspresi(teks):
+    """Hitung ekspresi sederhana untuk kolom Qty: + - * / ( ), 'x' atau '×' = kali, ':' atau '÷' = bagi,
+    koma/titik = desimal. Mengembalikan angka, atau None jika tidak valid. Aman: tidak memakai eval()."""
+    import ast, operator
+    s = str(teks).strip().lower().replace("×", "*").replace("x", "*").replace("÷", "/").replace(":", "/")
+    s = s.replace(",", ".").replace(" ", "").strip("=")
+    if not s or len(s) > 60:
+        return None
+    ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
+
+    def ev(n):
+        if isinstance(n, ast.Expression):
+            return ev(n.body)
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+            return n.value
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.UAdd, ast.USub)):
+            v = ev(n.operand)
+            return v if isinstance(n.op, ast.UAdd) else -v
+        if isinstance(n, ast.BinOp) and type(n.op) in ops:
+            return ops[type(n.op)](ev(n.left), ev(n.right))
+        raise ValueError("tidak diizinkan")
+    try:
+        return ev(ast.parse(s, mode="eval"))
+    except (ValueError, SyntaxError, ZeroDivisionError, OverflowError, RecursionError, TypeError, MemoryError):
+        return None
+
+
 NAMA_HARI = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
 
 
@@ -440,6 +471,7 @@ class App(tk.Tk):
         self.build_kasir(); self.build_trx(); self.build_brg(); self.build_help()
         self.bind_keys()
         self.bind_class("TButton", "<Return>", lambda e: (e.widget.invoke(), "break")[1])
+        self.bind_all("<KP_Enter>", lambda e: (e.widget.event_generate("<Return>"), "break")[1])
         self.nb.bind("<<NotebookTabChanged>>", self.tab_berubah)
         self.refresh_all()
         self.ok = True
@@ -752,9 +784,12 @@ class App(tk.Tk):
         self.ent = ttk.Entry(top, textvariable=self.q, width=34)
         self.ent.pack(side="left", padx=5)
         ttk.Label(top, text="Qty").pack(side="left")
-        self.qty = tk.IntVar(value=1)
+        self.qty = tk.StringVar(value="1")
         self.sp_qty = ttk.Spinbox(top, from_=1, to=9999, textvariable=self.qty, width=6)
         self.sp_qty.pack(side="left", padx=5)
+        self.lbl_hasil = ttk.Label(top, text="", width=17, foreground="#2563eb")
+        self.lbl_hasil.pack(side="left")
+        self.qty.trace_add("write", lambda *a: self.hasil_qty())
         ttk.Button(top, text="+ Tambah (Enter)", command=self.tambah).pack(side="left", padx=3)
         ttk.Button(top, text="Barang bebas (F3)", command=self.tambah_bebas).pack(side="left", padx=3)
         self.lb = tk.Listbox(f, height=4, exportselection=False, font=("Segoe UI", 11), relief="flat", highlightthickness=1,
@@ -819,9 +854,8 @@ class App(tk.Tk):
         self.gambar_tab()
 
     def enter_qty(self):
-        """Enter di kolom Qty = tambahkan barang (kecuali belum ada yang diketik/dipilih)."""
-        if self.q.get().strip() or self.pilih_manual:
-            self.tambah()
+        """Enter di kolom Qty = tambahkan barang yang tersorot di daftar (sama seperti Enter di kolom cari)."""
+        self.tambah()
         return "break"
 
     def on_key(self, e):
@@ -848,11 +882,31 @@ class App(tk.Tk):
             self.pilih_manual = True
         return "break"
 
+    def hasil_qty(self):
+        """Tampilkan hasil hitungan di sebelah kolom Qty saat yang diketik berupa ekspresi."""
+        t = self.qty.get().strip()
+        if not t or re.fullmatch(r"\d+", t):
+            return self.lbl_hasil.config(text="")
+        v = hitung_ekspresi(t)
+        if v is None:
+            self.lbl_hasil.config(text="= ?", foreground="#dc2626")
+        elif v > 99999:
+            self.lbl_hasil.config(text="= terlalu besar", foreground="#dc2626")
+        elif float(v).is_integer():
+            self.lbl_hasil.config(text="= %d" % v, foreground="#2563eb")
+        else:
+            self.lbl_hasil.config(text="= %d (dibulatkan)" % int(v + 0.5), foreground="#2563eb")
+
     def jumlah(self):
-        try:
-            return max(1, int(self.qty.get()))
-        except Exception:
-            return 1
+        """Nilai kolom Qty (boleh hitungan, mis. 3*20+5). None jika tidak valid."""
+        teks = self.qty.get()
+        v = hitung_ekspresi(teks)
+        if v is None or v < 0.5 or v > 99999:
+            messagebox.showwarning("Qty tidak valid", "Isi kolom Qty dengan angka atau hitungan, mis. 12 atau 3*20+5 "
+                                   "(hasil 1 - 99999).\nYang terbaca: '%s'" % teks)
+            self.sp_qty.focus_set()
+            return None
+        return int(v + 0.5)
 
     def masukkan(self, nama, harga, q, modal=0):
         self.modal[nama] = modal
@@ -868,15 +922,21 @@ class App(tk.Tk):
             return messagebox.showinfo("Info", "Tidak ada barang yang cocok.\nGunakan 'Barang bebas' (F3).")
         c = self.lb.curselection()
         i = self.cocok[c[0] if c else 0]
-        self.masukkan(i["name"], float(i["price"]), self.jumlah(), float(i.get("cost") or 0))
-        self.q.set(""); self.qty.set(1); self.filter(); self.ent.focus_set()
+        q = self.jumlah()
+        if q is None:
+            return
+        self.masukkan(i["name"], float(i["price"]), q, float(i.get("cost") or 0))
+        self.q.set(""); self.qty.set("1"); self.filter(); self.ent.focus_set()
 
     def tambah_bebas(self):
+        q = self.jumlah()
+        if q is None:
+            return
         n = simpledialog.askstring("Barang bebas", "Nama barang/jasa:")
         h = simpledialog.askfloat("Barang bebas", "Harga satuan:") if n else None
         m = simpledialog.askfloat("Barang bebas", "Modal/harga beli satuan (0 jika tidak ada):", initialvalue=0) if (n and h is not None) else None
         if n and h is not None:
-            self.masukkan(n, h, self.jumlah(), m or 0)
+            self.masukkan(n, h, q, m or 0)
 
     def sel(self, ketat=False):
         s = self.tv.selection()
